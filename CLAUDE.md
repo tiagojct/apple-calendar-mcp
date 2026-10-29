@@ -8,7 +8,8 @@ Machine-specific notes (install path, local calendars) go in `CLAUDE.local.md` (
 - `./build.sh` — `swiftc -O -licucore` (ICU maps Windows TZ names), embeds `Info.plist`, ad-hoc signs with
   identifier `local.apple-calendar-mcp` and designated requirement `identifier "local.apple-calendar-mcp"`
   (not cdhash), so TCC grants survive rebuilds. Keep the identifier.
-- After a rebuild, restart Claude Desktop so it respawns the server.
+- After a rebuild, restart Claude Desktop and Claude Code (server `apple-calendar`, user scope) so they respawn the server.
+  Claude Code uses the binary in this folder. The agenda skill and plugin/scripts/agenda-status depend on it.
 - The binary re-execs itself with `responsibility_spawnattrs_setdisclaim` so Calendar/Reminders
   permission belongs to this binary, not to the host app. Don't remove that block.
 - `store.reset()` runs before every tools/call: without a run loop the EventKit cache goes stale
@@ -40,6 +41,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
   and delete the test events afterwards.
 - `tccutil reset Calendar <id>` does not work for this binary (not an app bundle); re-grant access in
   System Settings > Privacy & Security > Calendars.
+- v0.5.0 changes (free_slots, conflicts, reminder recurrence and overdue) were tested by hand in `MCP Test` and in the Inbox list; test data deleted.
 - Last full manual pass (v0.4.0): all event, search, import_ics (incl. 6 Windows TZIDs, EXDATE,
   BYSETPOS/BYMONTH) and reminder paths. Not covered: access re-request after a real denial,
   time-zone change while the server runs, EXDATE removal failure, read-only reminder lists.

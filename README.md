@@ -69,13 +69,14 @@ later, the next tool call picks it up — no restart needed.
 | `list_events` | Events in a range (default: today + 7 days); recurring events expanded into occurrences |
 | `search_events` | Find events by text in title, location or notes (default: 30 days back, 120 days span) |
 | `get_event` | Full details: notes, URL, RRULE, alerts, organizer, attendees |
-| `create_event` | New event; `all_day`, `recurrence`, `alarms_minutes`, `url`, `location`, `notes` |
+| `create_event` | New event; `all_day`, `recurrence`, `alarms_minutes`, `url`, `location`, `notes`. Reports overlapping events (`conflicts`) |
 | `update_event` | Change any field, one occurrence or `span: future`, move to another calendar |
 | `delete_event` | Delete an event, one occurrence, or this and future occurrences |
 | `import_ics` | Import an `.ics` file or text; `dry_run`, `skip_duplicates`, `alarms_minutes` override |
 | `list_reminder_lists` | Reminder lists |
-| `list_reminders` | Reminders, incomplete by default; filter by list or due window |
-| `create_reminder` | New reminder with optional due date, alert, priority, list |
+| `free_slots` | Free intervals inside working hours per day; all-day and free-marked events do not block |
+| `list_reminders` | Reminders, incomplete by default; filter by list, due window or `overdue`; returns `structuredContent` |
+| `create_reminder` | New reminder with optional due date, alert, priority, list, recurrence |
 | `update_reminder` | Change any field, mark completed, move to another list |
 | `delete_reminder` | Delete a reminder |
 

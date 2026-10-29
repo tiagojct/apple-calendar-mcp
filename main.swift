@@ -234,6 +234,51 @@ func fetchEvents(_ from: Date, _ to: Date, _ cals: [EKCalendar]) -> [EKEvent] {
         .sorted { $0.startDate < $1.startDate }
 }
 
+/// An event that makes you busy: timed, shorter than a day, not marked free.
+func blocks(_ e: EKEvent) -> Bool { !e.isAllDay && e.availability != .free && e.endDate.timeIntervalSince(e.startDate) < 86400 }
+
+func clock(_ v: Any?, _ fallback: Int) throws -> Int {
+    guard let s = v as? String else { return fallback }
+    let p = s.split(separator: ":").compactMap { Int($0) }
+    guard p.count == 2, (0...24).contains(p[0]), (0..<60).contains(p[1]) else { throw Err("time must be HH:MM, got '\(s)'") }
+    return p[0] * 60 + p[1]
+}
+
+/// Free intervals inside the working hours of each day. Busy = timed events shorter than a day, not marked free.
+func freeSlots(_ a: [String: Any]) throws -> String {
+    let cals = try calendars(named: a["calendar"] as? String)
+    let (from, to) = try dateRange(a, defaultFrom: Date(), defaultDays: 7)
+    let open = try clock(a["day_start"], 9 * 60), close = try clock(a["day_end"], 18 * 60)
+    guard close > open else { throw Err("day_end must be after day_start") }
+    let minLen = max(a["min_minutes"] as? Int ?? 30, 1)
+    let weekends = a["weekends"] as? Bool ?? false
+    let cal = Calendar.current
+    let busy = fetchEvents(from, to, cals).filter(blocks)
+    var slots: [[String: Any]] = [], lines: [String] = []
+    var day = cal.startOfDay(for: from)
+    while day < to {
+        defer { day = cal.date(byAdding: .day, value: 1, to: day)! }
+        if !weekends && cal.isDateInWeekend(day) { continue }
+        let lo = max(day.addingTimeInterval(Double(open) * 60), from), hi = min(day.addingTimeInterval(Double(close) * 60), to)
+        guard hi > lo else { continue }
+        var cursor = lo
+        let today = busy.filter { $0.endDate > lo && $0.startDate < hi }.sorted { $0.startDate < $1.startDate }
+        var gaps: [(Date, Date)] = []
+        for e in today {
+            if e.startDate > cursor { gaps.append((cursor, e.startDate)) }
+            cursor = max(cursor, e.endDate)
+        }
+        if cursor < hi { gaps.append((cursor, hi)) }
+        for (g0, g1) in gaps where g1.timeIntervalSince(g0) >= Double(minLen) * 60 {
+            let mins = Int(g1.timeIntervalSince(g0) / 60)
+            slots.append(["start": iso.string(from: g0), "end": iso.string(from: g1), "minutes": mins])
+            lines.append("\(iso.string(from: g0)) - \(posixFmt("HH:mm").string(from: g1)) (\(mins) min)")
+        }
+    }
+    structured = ["from": iso.string(from: from), "to": iso.string(from: to), "slots": slots]
+    return lines.isEmpty ? "no free slots" : lines.joined(separator: "\n")
+}
+
 func listEvents(_ a: [String: Any]) throws -> String {
     let cals = try calendars(named: a["calendar"] as? String)
     let (from, to) = try dateRange(a, defaultFrom: Calendar.current.startOfDay(for: Date()), defaultDays: 7)
@@ -299,7 +344,7 @@ func applyAlarms(_ e: EKEvent, _ mins: [Int]) {
     for m in mins where m >= 0 { e.addAlarm(EKAlarm(relativeOffset: -Double(m) * 60)) }
 }
 
-func applyRecurrence(_ e: EKEvent, _ r: String) throws {
+func applyRecurrence(_ e: EKCalendarItem, _ r: String) throws {
     for old in e.recurrenceRules ?? [] { e.removeRecurrenceRule(old) }
     let v = r.trimmingCharacters(in: .whitespaces)
     if v.isEmpty || v.lowercased() == "none" { return }
@@ -331,9 +376,12 @@ func createEvent(_ a: [String: Any]) throws -> String {
     if let u = a["url"] as? String, !u.isEmpty { e.url = URL(string: u) }
     if let al = ints(a["alarms_minutes"]) { applyAlarms(e, al) }
     if let r = a["recurrence"] as? String { try applyRecurrence(e, r) }
+    let clashes = e.isAllDay ? [] : fetchEvents(e.startDate, e.endDate, try calendars(named: nil)).filter(blocks)
     try store.save(e, span: .futureEvents)
     structured = ["event": eventDict(e, full: true)]
+    if !clashes.isEmpty { structured?["conflicts"] = clashes.map { eventDict($0, full: false) } }
     return "created in \(e.calendar.title): " + eventLine(e)
+        + (clashes.isEmpty ? "" : "\noverlaps with:\n" + clashes.map(eventLine).joined(separator: "\n"))
 }
 
 func updateEvent(_ a: [String: Any]) throws -> String {
@@ -663,6 +711,16 @@ func listReminderLists() throws -> String {
 
 func dueDate(_ r: EKReminder) -> Date? { r.dueDateComponents.flatMap { Calendar.current.date(from: $0) } }
 
+func reminderDict(_ r: EKReminder) -> [String: Any] {
+    var d: [String: Any] = ["id": r.calendarItemIdentifier, "list": r.calendar.title, "title": r.title ?? "", "completed": r.isCompleted]
+    if let c = r.dueDateComponents, let dt = dueDate(r) { d["due"] = c.hour == nil ? dayFmt.string(from: dt) : iso.string(from: dt) }
+    if r.priority > 0 { d["priority"] = r.priority }
+    if let n = r.notes, !n.isEmpty { d["notes"] = n }
+    if let u = r.url { d["url"] = u.absoluteString }
+    if let rule = r.recurrenceRules?.first { d["recurrence"] = rruleString(rule) }
+    return d
+}
+
 func fmtReminder(_ r: EKReminder) -> String {
     var due = "no due date"
     if let c = r.dueDateComponents, let d = dueDate(r) {
@@ -670,6 +728,7 @@ func fmtReminder(_ r: EKReminder) -> String {
     }
     return "\(r.calendar.title) | \(r.isCompleted ? "[x]" : "[ ]") \(r.title ?? "") | \(due)"
         + (r.priority > 0 ? " | priority=\(r.priority)" : "")
+        + (r.recurrenceRules?.first.map { " | repeats=\(rruleString($0))" } ?? "")
         + (r.notes?.isEmpty == false ? " | notes=\(r.notes!.replacingOccurrences(of: "\n", with: " ").prefix(120))" : "")
         + " | id=\(r.calendarItemIdentifier)"
 }
@@ -693,7 +752,12 @@ func listReminders(_ a: [String: Any]) throws -> String {
         let end = Calendar.current.date(byAdding: .day, value: days, to: Date())!
         items = items.filter { r in dueDate(r).map { $0 <= end } ?? false }
     }
+    if a["overdue"] as? Bool == true {
+        let now = Date(), today = Calendar.current.startOfDay(for: now)
+        items = items.filter { r in dueDate(r).map { $0 < (r.dueDateComponents?.hour == nil ? today : now) } ?? false }
+    }
     items.sort { (dueDate($0) ?? .distantFuture) < (dueDate($1) ?? .distantFuture) }
+    structured = ["reminders": items.map(reminderDict)]
     return items.isEmpty ? "no reminders" : items.map(fmtReminder).joined(separator: "\n")
 }
 
@@ -719,7 +783,9 @@ func createReminder(_ a: [String: Any]) throws -> String {
     if let d = a["due"] as? String {
         try setDue(r, d, alarmMinutesBefore: a["alarm_minutes_before"] as? Int, withAlarm: a["alarm"] as? Bool ?? true)
     }
+    if let rec = a["recurrence"] as? String { try applyRecurrence(r, rec) }
     try store.save(r, commit: true)
+    structured = ["reminder": reminderDict(r)]
     return "created: " + fmtReminder(r)
 }
 
@@ -743,7 +809,9 @@ func updateReminder(_ a: [String: Any]) throws -> String {
             for al in r.alarms ?? [] { r.removeAlarm(al) }
         } else { try setDue(r, d, alarmMinutesBefore: a["alarm_minutes_before"] as? Int, withAlarm: a["alarm"] as? Bool ?? true) }
     }
+    if let rec = a["recurrence"] as? String { try applyRecurrence(r, rec) }
     try store.save(r, commit: true)
+    structured = ["reminder": reminderDict(r)]
     return "updated: " + fmtReminder(r)
 }
 
@@ -774,6 +842,16 @@ let toolSchemas: [[String: Any]] = [
         "calendar": ["type": "string", "description": "calendar name, default all"],
         "limit": ["type": "integer", "description": "max results, default 50"]],
         "required": ["query"]]],
+    ["name": "free_slots", "description": "Free intervals inside working hours, per day. Busy = timed events shorter than a day that are not marked free; all-day events do not block. Default: now, 7 days, 09:00-18:00, weekdays, slots of 30 min or more.",
+     "inputSchema": ["type": "object", "properties": [
+        "from": ["type": "string", "description": "'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM', default now"],
+        "to": ["type": "string", "description": "'YYYY-MM-DD' (inclusive day) or 'YYYY-MM-DD HH:MM'; overrides days"],
+        "days": ["type": "integer", "description": "days from 'from', default 7"],
+        "day_start": ["type": "string", "description": "'HH:MM', default 09:00"],
+        "day_end": ["type": "string", "description": "'HH:MM', default 18:00"],
+        "min_minutes": ["type": "integer", "description": "shortest slot to report, default 30"],
+        "weekends": ["type": "boolean", "description": "include Saturday and Sunday, default false"],
+        "calendar": ["type": "string", "description": "calendar name, default all"]]]],
     ["name": "get_event", "description": "Full details of one event: notes, url, recurrence (RRULE), alarms, organizer, attendees with status, calendar account.",
      "inputSchema": ["type": "object", "properties": [
         "id": ["type": "string", "description": "id from list_events/search_events"],
@@ -818,7 +896,8 @@ let toolSchemas: [[String: Any]] = [
      "inputSchema": ["type": "object", "properties": [
         "list": ["type": "string", "description": "list name, default all"],
         "include_completed": ["type": "boolean"],
-        "due_within_days": ["type": "integer", "description": "only reminders due within N days (incl. overdue)"]]]],
+        "due_within_days": ["type": "integer", "description": "only reminders due within N days (incl. overdue)"],
+        "overdue": ["type": "boolean", "description": "only reminders whose due time (or due day, if no time) has passed"]]]],
     ["name": "create_reminder", "description": "Create a reminder. 'due' is 'YYYY-MM-DD HH:MM' (alert fires at that time) or 'YYYY-MM-DD' (no alert).",
      "inputSchema": ["type": "object", "properties": [
         "title": ["type": "string"], "notes": ["type": "string"], "url": ["type": "string"],
@@ -826,13 +905,15 @@ let toolSchemas: [[String: Any]] = [
         "due": ["type": "string"],
         "alarm": ["type": "boolean", "description": "alert at due time, default true"],
         "alarm_minutes_before": ["type": "integer", "description": "alert this many minutes before due, default 0"],
-        "priority": ["type": "integer", "description": "0 none, 1 high, 5 medium, 9 low"]],
+        "priority": ["type": "integer", "description": "0 none, 1 high, 5 medium, 9 low"],
+        "recurrence": ["type": "string", "description": "RRULE, e.g. 'FREQ=WEEKLY;BYDAY=MO'; needs a due date"]],
         "required": ["title"]]],
     ["name": "update_reminder", "description": "Update a reminder by id. Pass only fields to change; due 'none' clears the due date; completed=true marks it done.",
      "inputSchema": ["type": "object", "properties": [
         "id": ["type": "string"], "title": ["type": "string"], "notes": ["type": "string"], "url": ["type": "string"],
         "list": ["type": "string"], "due": ["type": "string"], "alarm": ["type": "boolean"],
-        "alarm_minutes_before": ["type": "integer"], "priority": ["type": "integer"], "completed": ["type": "boolean"]],
+        "alarm_minutes_before": ["type": "integer"], "priority": ["type": "integer"], "completed": ["type": "boolean"],
+        "recurrence": ["type": "string", "description": "RRULE, or 'none' to stop repeating"]],
         "required": ["id"]]],
     ["name": "delete_reminder", "description": "Delete a reminder by id.",
      "inputSchema": ["type": "object", "properties": ["id": ["type": "string"]], "required": ["id"]]],
@@ -843,6 +924,7 @@ func callTool(_ name: String, _ args: [String: Any]) throws -> String {
     case "list_calendars": return try listCalendars()
     case "list_events": return try listEvents(args)
     case "search_events": return try searchEvents(args)
+    case "free_slots": return try freeSlots(args)
     case "get_event": return try getEvent(args)
     case "update_event": return try updateEvent(args)
     case "create_event": return try createEvent(args)
@@ -880,7 +962,7 @@ while let line = readLine(strippingNewline: true) {
         let asked = params["protocolVersion"] as? String ?? ""
         result = ["protocolVersion": supported.contains(asked) ? asked : supported[0],
                   "capabilities": ["tools": [:] as [String: Any]],
-                  "serverInfo": ["name": "apple-calendar", "version": "0.4.0"]]
+                  "serverInfo": ["name": "apple-calendar", "version": "0.5.0"]]
     case "ping":
         result = [:]
     case "tools/list":

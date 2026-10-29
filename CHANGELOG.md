@@ -4,6 +4,14 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-10-29
+
+### Added
+- `free_slots`: free intervals inside working hours (`day_start`, `day_end`, `min_minutes`, `weekends`).
+- `create_event` reports timed events that overlap the new one (text and `conflicts` in `structuredContent`). It still saves the event.
+- Reminders: `recurrence` on `create_reminder` and `update_reminder`, `overdue` filter on `list_reminders`.
+- `structuredContent` for `list_reminders`, `create_reminder` and `update_reminder`.
+
 ## [0.4.0] - 2026-10-02
 
 First public release.
@@ -44,4 +52,5 @@ First public release.
 - `import_ics`.
 - Reminders tools.
 
+[0.5.0]: https://github.com/Puhavik/apple-calendar-mcp/releases/tag/v0.5.0
 [0.4.0]: https://github.com/Puhavik/apple-calendar-mcp/releases/tag/v0.4.0

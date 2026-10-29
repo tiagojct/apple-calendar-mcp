@@ -9,3 +9,4 @@ CLAUDE.local.md
 *.orig
 
 .DS_Store
+_CodeSignature/
