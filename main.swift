@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import Foundation
 import EventKit
+import CryptoKit
 
 // Claude.app spawns tools via a "disclaimer" helper, so macOS would ask Claude's versioned
 // CLI bundle for Calendar access. Re-exec disclaiming responsibility so the permission
@@ -939,12 +940,141 @@ func callTool(_ name: String, _ args: [String: Any]) throws -> String {
     }
 }
 
+// MARK: - sync (command line only, for launchd)
+
+// One-way copy: `apple-calendar-mcp sync --from A --to B`. Each copy holds a marker in its notes:
+// [qd-sync:<source tag>:<key>:<fingerprint>]. Sync touches only events with the marker of its source.
+func sha(_ s: String, _ n: Int) -> String {
+    String(SHA256.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined().prefix(n))
+}
+
+/// Same occurrence, same key. A moved event gets a new key, so sync deletes the copy and creates a new one.
+func syncKey(_ e: EKEvent) -> String {
+    let id = e.calendarItemExternalIdentifier ?? e.eventIdentifier ?? ""
+    return sha("\(id)|\(e.occurrenceDate?.timeIntervalSince1970 ?? 0)", 16)
+}
+
+func syncAlarms(_ e: EKEvent) -> [Int] {
+    (e.alarms ?? []).compactMap { $0.absoluteDate == nil ? Int(-$0.relativeOffset / 60) : nil }.sorted()
+}
+
+/// Changes when a copied field of the source changes.
+func syncFingerprint(_ e: EKEvent) -> String {
+    sha([e.title ?? "", "\(e.startDate.timeIntervalSince1970)", "\(e.endDate.timeIntervalSince1970)",
+         "\(e.isAllDay)", e.location ?? "", e.notes ?? "", e.url?.absoluteString ?? "",
+         "\(e.availability == .free)", "\(syncAlarms(e))"].joined(separator: "\u{1f}"), 12)
+}
+
+func syncMarker(_ notes: String?) -> (tag: String, key: String, fp: String)? {
+    guard let notes, let r = notes.range(of: #"\[qd-sync:[0-9a-f]{8}:[0-9a-f]{16}:[0-9a-f]{12}\]"#,
+                                         options: [.regularExpression, .backwards]) else { return nil }
+    let p = notes[r].dropFirst(1).dropLast(1).split(separator: ":").map(String.init)
+    return (p[1], p[2], p[3])
+}
+
+func syncFill(_ c: EKEvent, from s: EKEvent, marker: String) {
+    c.title = s.title
+    c.isAllDay = s.isAllDay
+    c.timeZone = s.timeZone
+    c.startDate = s.startDate
+    c.endDate = s.endDate
+    c.location = s.location
+    c.url = s.url
+    c.notes = (s.notes?.isEmpty == false ? s.notes! + "\n\n" : "") + marker
+    if s.availability == .free { c.availability = .free }
+    c.alarms = syncAlarms(s).map { EKAlarm(relativeOffset: TimeInterval(-$0 * 60)) }
+}
+
+func syncNormal(_ s: String?) -> String { (s ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+
+func runSync(_ argv: [String]) throws -> Int32 {
+    var opts: [String: String] = [:]; var flags = Set<String>(); var i = 0
+    while i < argv.count {
+        let k = argv[i]
+        if ["--dry-run", "--force", "--undo"].contains(k) { flags.insert(k); i += 1; continue }
+        guard ["--from", "--to", "--days"].contains(k), i + 1 < argv.count else { throw Err("bad argument \(k)") }
+        opts[k] = argv[i + 1]; i += 2
+    }
+    guard let from = opts["--from"], let to = opts["--to"] else {
+        throw Err("usage: sync --from <calendar> --to <calendar> [--days 90] [--dry-run] [--force] [--undo]")
+    }
+    guard let days = Int(opts["--days"] ?? "90"), days > 0 else { throw Err("--days must be a positive number") }
+    let dry = flags.contains("--dry-run")
+    let sources = try calendars(named: from)
+    guard sources.count == 1, let source = sources.first else { throw Err("calendar '\(from)' is ambiguous") }
+    let target = try writableCalendar(to)
+    guard source.calendarIdentifier != target.calendarIdentifier else { throw Err("source and target are the same calendar") }
+    let tag = sha(source.title, 8)
+    let cal = Calendar.current
+    let today = cal.startOfDay(for: Date())
+    var out: [String] = []; var errors = 0
+    func act(_ what: String, _ e: EKEvent, _ write: () throws -> Void) {
+        out.append("\(what): \(fmtDate(e.startDate, allDay: e.isAllDay)) | \(e.title ?? "")")
+        guard !dry else { return }
+        do { try write() } catch { errors += 1; out.append("error: \(error.localizedDescription)") }
+    }
+
+    if flags.contains("--undo") {
+        let wide = fetchEvents(cal.date(byAdding: .year, value: -1, to: today)!, cal.date(byAdding: .year, value: 2, to: today)!, [target])
+        for e in wide where syncMarker(e.notes)?.tag == tag { act("delete", e) { try store.remove(e, span: .thisEvent) } }
+    } else {
+        let end = cal.date(byAdding: .day, value: days, to: today)!
+        let wanted = fetchEvents(today, end, [source]).filter { $0.status != .canceled }
+        let existing = fetchEvents(today, end, [target])
+        var copies: [String: EKEvent] = [:]; var extra: [EKEvent] = []; var others = Set<String>()
+        for e in existing {
+            if let m = syncMarker(e.notes) {
+                // A copy from another source counts as an event of the target, so one invite in two sources gives one copy.
+                guard m.tag == tag else { others.insert("\(syncNormal(e.title))|\(e.startDate.timeIntervalSince1970)"); continue }
+                if copies[m.key] == nil { copies[m.key] = e } else { extra.append(e) }
+            } else {
+                others.insert("\(syncNormal(e.title))|\(e.startDate.timeIntervalSince1970)")
+                if let x = e.calendarItemExternalIdentifier { others.insert(x) }
+            }
+        }
+        let wantedKeys = Set(wanted.map(syncKey))
+        let stale = copies.filter { !wantedKeys.contains($0.key) }.map(\.value) + extra
+        // An empty or broken source must not wipe the target.
+        if !flags.contains("--force"), !copies.isEmpty, wanted.isEmpty || (stale.count > 5 && stale.count * 2 > copies.count) {
+            FileHandle.standardError.write(Data("sync stopped: \(stale.count) of \(copies.count) copies would be deleted, \(wanted.count) source events. Use --force if this is correct.\n".utf8))
+            return 2
+        }
+        for e in stale { act("delete", e) { try store.remove(e, span: .thisEvent) } }
+        for s in wanted {
+            let key = syncKey(s), fp = syncFingerprint(s), marker = "[qd-sync:\(tag):\(key):\(fp)]"
+            if let c = copies[key] {
+                guard syncMarker(c.notes)?.fp != fp else { continue }
+                act("update", s) { syncFill(c, from: s, marker: marker); try store.save(c, span: .thisEvent) }
+            } else if others.contains("\(syncNormal(s.title))|\(s.startDate.timeIntervalSince1970)")
+                        || (!(s.hasRecurrenceRules || s.isDetached) && s.calendarItemExternalIdentifier.map(others.contains) == true) {
+                continue  // the target already has this event, not as a copy
+            } else {
+                act("create", s) {
+                    let c = EKEvent(eventStore: store)
+                    c.calendar = target
+                    syncFill(c, from: s, marker: marker)
+                    try store.save(c, span: .thisEvent)
+                }
+            }
+        }
+    }
+    if !out.isEmpty || dry {
+        let stamp = iso.string(from: Date())
+        print(([ "\(stamp) \(from) > \(to)\(dry ? " (dry run)" : "")" ] + out + ["\(out.count) changes, \(errors) errors"]).joined(separator: "\n"))
+    }
+    return errors > 0 ? 1 : 0
+}
+
 func send(_ obj: [String: Any]) {
     let d = try! JSONSerialization.data(withJSONObject: obj)
     FileHandle.standardOutput.write(d + "\n".data(using: .utf8)!)
 }
 
 eventsAccessError = requestAccess(.event)
+if CommandLine.arguments.dropFirst().first == "sync" {
+    do { exit(try runSync(Array(CommandLine.arguments.dropFirst(2)))) }
+    catch { FileHandle.standardError.write(Data("error: \(error.localizedDescription)\n".utf8)); exit(1) }
+}
 remindersAccessError = requestAccess(.reminder)
 if let e = eventsAccessError { FileHandle.standardError.write(Data(("calendar: " + e + "\n").utf8)) }
 if let e = remindersAccessError { FileHandle.standardError.write(Data(("reminders: " + e + "\n").utf8)) }
@@ -962,7 +1092,7 @@ while let line = readLine(strippingNewline: true) {
         let asked = params["protocolVersion"] as? String ?? ""
         result = ["protocolVersion": supported.contains(asked) ? asked : supported[0],
                   "capabilities": ["tools": [:] as [String: Any]],
-                  "serverInfo": ["name": "apple-calendar", "version": "0.5.0"]]
+                  "serverInfo": ["name": "apple-calendar", "version": "0.6.0"]]
     case "ping":
         result = [:]
     case "tools/list":

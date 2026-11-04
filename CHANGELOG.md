@@ -4,6 +4,11 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] - 2026-11-04
+
+### Added
+- `sync` command line mode: one-way copy of the events of one calendar to another (`--from`, `--to`, `--days`, `--dry-run`, `--force`, `--undo`). For launchd. It is not an MCP tool.
+
 ## [0.5.0] - 2026-10-29
 
 ### Added

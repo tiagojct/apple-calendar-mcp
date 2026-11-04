@@ -100,6 +100,22 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
   | ./apple-calendar-mcp
 ```
 
+## One-way calendar sync
+
+The binary also has a command line mode, for launchd. It is not an MCP tool.
+
+```sh
+./apple-calendar-mcp sync --from "Work" --to "Shared" --days 90 --dry-run
+```
+
+- It copies each occurrence as a single event: title, times, location, notes, URL, alerts.
+- It keeps a marker `[qd-sync:...]` in the notes of each copy. It changes only the events with the marker of that source.
+- It updates or deletes a copy when the source changes. It leaves earlier copies alone.
+- It skips a source event if the target has an event with the same title and start, or the same identifier. This includes copies from another source.
+- It stops with exit code 2 if the source is empty or if most copies would be deleted. `--force` overrides this.
+- `--undo` deletes the copies of that source from one year ago to two years ahead.
+- Attendee data is often missing on read-only calendars, so it cannot skip declined invitations.
+
 ## Limitations
 
 - macOS only (EventKit).

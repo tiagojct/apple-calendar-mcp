@@ -35,6 +35,11 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
 - Errors: throw `Err("...")`, surfaced as `isError: true`.
 - Bump `serverInfo.version` in `main.swift` and add a `CHANGELOG.md` entry for each release.
 
+## Sync
+- `sync` is a command line mode in `main.swift`, not an MCP tool. README has the options. launchd runs it, one agent for each source (`quarterdeck-calendar-sync` for TJ UP, `quarterdeck-calendar-sync-google` for TJ Google, template in `~/quarterdeck/templates/launchd`).
+- A copy from another source counts as an existing event, so an invite in two sources gives one copy.
+- The key of a copy includes `occurrenceDate`, so a moved event is a delete and a create. A hand edit stays in a copy until its source changes.
+
 ## Testing
 - Write tests only in a scratch calendar `MCP Test`, never in real calendars. Create it with
   `osascript -e 'tell application "Calendar" to make new calendar with properties {name:"MCP Test"}'`
@@ -42,6 +47,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
 - `tccutil reset Calendar <id>` does not work for this binary (not an app bundle); re-grant access in
   System Settings > Privacy & Security > Calendars.
 - v0.5.0 changes (free_slots, conflicts, reminder recurrence and overdue) were tested by hand in `MCP Test` and in the Inbox list; test data deleted.
+- v0.6.0 `sync` was tested by hand from `TJ UP` to `MCP Test` (create, no change, update, stale delete, other source kept, manual event kept, duplicate skip, stop guard, undo); test data deleted. `MCP Test` is a local calendar, so iCloud storage was not tested.
 - Last full manual pass (v0.4.0): all event, search, import_ics (incl. 6 Windows TZIDs, EXDATE,
   BYSETPOS/BYMONTH) and reminder paths. Not covered: access re-request after a real denial,
   time-zone change while the server runs, EXDATE removal failure, read-only reminder lists.
