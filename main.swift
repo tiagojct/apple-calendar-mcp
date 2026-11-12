@@ -182,6 +182,7 @@ func eventDict(_ e: EKEvent, full: Bool) -> [String: Any] {
     ]
     if e.hasRecurrenceRules { d["occurrence_start"] = iso.string(from: e.startDate) }
     if let l = e.location, !l.isEmpty { d["location"] = l }
+    if let x = e.calendarItemExternalIdentifier { d["external_id"] = x }
     guard full else { return d }
     d["calendar_source"] = e.calendar.source?.title ?? ""
     d["writable"] = e.calendar.allowsContentModifications
@@ -196,7 +197,6 @@ func eventDict(_ e: EKEvent, full: Bool) -> [String: Any] {
         d["attendees"] = at.map { p -> String in
             "\(p.name ?? p.url.absoluteString.replacingOccurrences(of: "mailto:", with: "")) (\(statusName(p.participantStatus)))" }
     }
-    if let x = e.calendarItemExternalIdentifier { d["external_id"] = x }
     return d
 }
 
