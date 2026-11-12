@@ -10,3 +10,8 @@ mv -f apple-calendar-mcp.new apple-calendar-mcp
 codesign --force --sign - --identifier local.apple-calendar-mcp \
   -r='designated => identifier "local.apple-calendar-mcp"' apple-calendar-mcp
 echo "built $(pwd)/apple-calendar-mcp"
+# launchd keeps the old signature of a job's program and kills the new one (OS_REASON_CODESIGNING).
+# Restart each loaded job that runs this binary, so it picks up the new signature.
+for job in $(launchctl list | awk '/quarterdeck-calendar-sync/ {print $3}'); do
+  launchctl kickstart -k "gui/$(id -u)/$job" && echo "restarted $job"
+done
