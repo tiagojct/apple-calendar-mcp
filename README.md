@@ -116,6 +116,43 @@ The binary also has a command line mode, for launchd. It is not an MCP tool.
 - `--undo` deletes the copies of that source from one year ago to two years ahead.
 - Attendee data is often missing on read-only calendars, so it cannot skip declined invitations.
 
+## Meeting requests (peleg)
+
+Three more command line modes connect the calendar to peleg, a meeting request app. They are not MCP tools. Only start and end times leave the Mac: no title, note, location or attendee.
+
+```sh
+./apple-calendar-mcp availability --blocks "Available" --busy "Work" --busy "Home" --holidays "Holidays" --days 28
+./apple-calendar-mcp meet-apply --calendar "Work" < jobs.json
+./apple-calendar-mcp peleg-sync --config ~/.config/peleg/config.json
+```
+
+`availability` prints the body of `PUT /api/availability`: `{"generated_at", "blocks": [{"start", "end"}], "busy": [...]}`, all times ISO 8601 UTC, from the start of today to the end of day `--days` (default 28).
+
+- Blocks: each timed event of the blocks calendar. All-day events there are ignored.
+- Busy: timed events shorter than 24 hours that are not marked free, with their exact times. Every all-day or multi-day (24 hours or more) event gives its whole local days, also when it is marked free. Every event of the holidays calendar gives its whole days. Overlapping busy times are merged.
+- Cancelled events are skipped. Each calendar name must match one calendar (use `Title (Source)` for a duplicate title).
+
+`meet-apply` reads `{"jobs": [...]}` (the answer of `GET /api/calendar-jobs`) on stdin and prints `{"done": [job_id, ...], "errors": [...]}`. Exit code 1 when a job fails.
+
+- `put` creates the event of the request, or updates it: title, start, end, location, URL, notes.
+- `remove` deletes it. No event is not an error.
+- The event of a request is the one whose last line of notes is exactly `[qd-meet:<request_id>]`. A tag elsewhere in the notes (for example in the subject) does not count. A put job whose notes do not end with that tag fails.
+- It looks for the event from one year back to two years ahead, so an event moved by hand is still found.
+
+`peleg-sync` does one round: availability, `PUT /api/availability`, `GET /api/calendar-jobs`, meet-apply, `POST /api/calendar-jobs/ack` with the done job ids. It prints one log line with counts (`blocks= busy= jobs= done= errors=`), or one error line, and exits 1 on any error. If the PUT fails it stops there. The config is JSON:
+
+```json
+{"base_url": "https://meet.example.org", "token_file": "~/.config/peleg/token",
+ "blocks": "Available", "busy": ["Work", "Home"], "holidays": "Holidays", "target": "Work", "days": 28}
+```
+
+- `holidays` and `days` are optional.
+- `token_file` holds the bearer token on one line. It must have mode 600: the command refuses a file that the group or others can read. The token is never printed.
+- `base_url` must be `https`, or `http` to `127.0.0.1` or `localhost` for a local test. Redirects are not followed. Each HTTP call times out after 30 seconds.
+- Run it from launchd with the binary itself as the program, not from a wrapper script, so that the job keeps the calendar permission.
+
+`list_events`, `search_events` and `get_event` show `qd_marker: "meet"` for an event whose notes contain `[qd-meet:`, and `"sync"` for `[qd-sync:`.
+
 ## Limitations
 
 - macOS only (EventKit).

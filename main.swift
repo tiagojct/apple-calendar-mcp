@@ -183,6 +183,10 @@ func eventDict(_ e: EKEvent, full: Bool) -> [String: Any] {
     if e.hasRecurrenceRules { d["occurrence_start"] = iso.string(from: e.startDate) }
     if let l = e.location, !l.isEmpty { d["location"] = l }
     if let x = e.calendarItemExternalIdentifier { d["external_id"] = x }
+    // Which tool made the event (display only; meet-apply matches the exact last line of the notes).
+    if let n = e.notes {
+        if n.contains("[qd-meet:") { d["qd_marker"] = "meet" } else if n.contains("[qd-sync:") { d["qd_marker"] = "sync" }
+    }
     guard full else { return d }
     d["calendar_source"] = e.calendar.source?.title ?? ""
     d["writable"] = e.calendar.allowsContentModifications
@@ -332,7 +336,7 @@ func getEvent(_ a: [String: Any]) throws -> String {
     structured = ["event": d]
     let order = ["title", "calendar", "calendar_source", "start", "end", "all_day", "location", "url", "recurring",
                  "occurrence_start", "recurrence", "detached", "alarms_minutes", "organizer", "attendees", "notes",
-                 "writable", "id", "external_id"]
+                 "writable", "id", "external_id", "qd_marker"]
     return order.compactMap { k in d[k].map { v in
         let s = (v as? [Any]).map { $0.map { "\($0)" }.joined(separator: ", ") } ?? "\(v)"
         return "\(k): \(s)" } }.joined(separator: "\n")
@@ -1065,14 +1069,288 @@ func runSync(_ argv: [String]) throws -> Int32 {
     return errors > 0 ? 1 : 0
 }
 
+// MARK: - peleg (command line only, for launchd): availability, meet-apply, peleg-sync
+
+// The peleg app (meet.tiagojacinto.eu) gets only start and end times from this Mac, never a title,
+// note, location or attendee. It sends back calendar jobs for approved and cancelled meetings.
+
+/// ISO 8601 in UTC, e.g. 2026-12-01T14:00:00Z. The peleg API wants an offset on every time.
+let isoUTC: ISO8601DateFormatter = { let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime]; return f }()
+
+typealias Span = (start: Date, end: Date)
+
+/// `--key value` pairs; a key may repeat.
+func parseArgs(_ argv: [String], allowed: Set<String>, usage: String) throws -> [String: [String]] {
+    var out: [String: [String]] = [:]; var i = 0
+    while i < argv.count {
+        let k = argv[i]
+        guard allowed.contains(k), i + 1 < argv.count else { throw Err("bad argument \(k)\n\(usage)") }
+        out[k, default: []].append(argv[i + 1]); i += 2
+    }
+    return out
+}
+
+func jsonText(_ obj: Any) throws -> String {
+    String(decoding: try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self)
+}
+
+/// Exactly one calendar for a name; a duplicate title needs 'Title (Source)'.
+func oneCalendar(_ name: String) throws -> EKCalendar {
+    let hit = try calendars(named: name)
+    guard hit.count == 1 else { throw Err("calendar '\(name)' is ambiguous, use one of: " + hit.map(calLabel).joined(separator: ", ")) }
+    return hit[0]
+}
+
+/// The local days an event covers: from the start of its first day to the end of its last day.
+/// An end at midnight belongs to the day before (sources store all-day ends as 23:59:59 or as the next midnight).
+func wholeDays(_ e: EKEvent) -> Span {
+    let cal = Calendar.current
+    var last: Date = e.endDate
+    if last > e.startDate, cal.startOfDay(for: last) == last { last = last.addingTimeInterval(-1) }
+    let first = cal.startOfDay(for: e.startDate)
+    return (first, cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: max(last, e.startDate)))!)
+}
+
+/// Overlapping or touching intervals become one.
+func mergeSpans(_ v: [Span]) -> [Span] {
+    var out: [Span] = []
+    for s in v.sorted(by: { $0.start < $1.start }) {
+        if let l = out.last, s.start <= l.end { out[out.count - 1].end = max(l.end, s.end) } else { out.append(s) }
+    }
+    return out
+}
+
+func spansJSON(_ v: [Span]) -> [[String: String]] {
+    v.map { ["start": isoUTC.string(from: $0.start), "end": isoUTC.string(from: $0.end)] }
+}
+
+/// The body of PUT /api/availability, from the start of today to the end of day `days`.
+/// blocks: each timed event of the blocks calendar (all-day events are ignored).
+/// busy: timed events shorter than 24 hours and not marked free (exact times); every all-day or
+/// multi-day (24 hours or more) event, free or busy (whole local days); every event of the
+/// holidays calendar (whole local days).
+/// Cancelled events are skipped everywhere.
+func availabilityBody(blocks: String, busy: [String], holidays: String?, days: Int) throws -> [String: Any] {
+    guard days > 0 else { throw Err("days must be a positive number") }
+    guard !busy.isEmpty else { throw Err("at least one busy calendar is required") }
+    let blockCal = try oneCalendar(blocks)
+    let busyCals = try busy.map(oneCalendar)
+    let holidayCal = try holidays.map(oneCalendar)
+    let cal = Calendar.current, now = Date()
+    let from = cal.startOfDay(for: now)
+    let to = cal.date(byAdding: .day, value: days + 1, to: from)!
+    var blockSpans: [Span] = [], busySpans: [Span] = []
+    for e in fetchEvents(from, to, [blockCal]) where e.status != .canceled && !e.isAllDay && e.endDate > e.startDate {
+        blockSpans.append((e.startDate, e.endDate))
+    }
+    for e in fetchEvents(from, to, busyCals) where e.status != .canceled {
+        if e.isAllDay || e.endDate.timeIntervalSince(e.startDate) >= 86400 {
+            busySpans.append(wholeDays(e))  // all-day or multi-day: whole local days, also when marked free
+        } else if e.availability != .free && e.endDate > e.startDate {
+            busySpans.append((e.startDate, e.endDate))
+        }
+    }
+    if let h = holidayCal {
+        for e in fetchEvents(from, to, [h]) where e.status != .canceled { busySpans.append(wholeDays(e)) }
+    }
+    return ["generated_at": isoUTC.string(from: now),
+            "blocks": spansJSON(blockSpans.sorted { $0.start < $1.start }),
+            "busy": spansJSON(mergeSpans(busySpans))]
+}
+
+func runAvailability(_ argv: [String]) throws -> Int32 {
+    let usage = "usage: availability --blocks <calendar> --busy <calendar> [--busy <calendar> ...] [--holidays <calendar>] [--days 28]"
+    let a = try parseArgs(argv, allowed: ["--blocks", "--busy", "--holidays", "--days"], usage: usage)
+    guard let blocks = a["--blocks"]?.last, let busy = a["--busy"] else { throw Err(usage) }
+    guard let days = Int(a["--days"]?.last ?? "28") else { throw Err("--days must be a number") }
+    print(try jsonText(availabilityBody(blocks: blocks, busy: busy, holidays: a["--holidays"]?.last, days: days)))
+    return 0
+}
+
+/// The request id when the last non-empty line of the notes is exactly `[qd-meet:<id>]`.
+/// Only the last line counts: the subject (user text) is in the notes too and may hold a fake tag.
+func meetRequestId(_ notes: String?) -> Int? {
+    guard let notes else { return nil }
+    var lines = notes.components(separatedBy: .newlines)
+    while let l = lines.last, l.trimmingCharacters(in: .whitespaces).isEmpty { lines.removeLast() }
+    guard let last = lines.last, last.hasPrefix("[qd-meet:"), last.hasSuffix("]") else { return nil }
+    let digits = last.dropFirst(9).dropLast()
+    guard !digits.isEmpty, digits.allSatisfy({ ("0"..."9").contains($0) }) else { return nil }
+    return Int(digits)
+}
+
+/// Apply peleg calendar jobs to one calendar. put creates or updates the event of the request;
+/// remove deletes it (no event is fine). Returns the job ids that are done and one error per failed job.
+func applyMeetJobs(_ jobs: [[String: Any]], calendar name: String) throws -> (done: [Int], errors: [String]) {
+    guard !jobs.isEmpty else { return ([], []) }
+    let target = try writableCalendar(name)
+    let cal = Calendar.current, now = Date()
+    // Look wide, so that an event moved by hand is still found and not copied.
+    var lo = cal.date(byAdding: .year, value: -1, to: now)!, hi = cal.date(byAdding: .year, value: 2, to: now)!
+    for j in jobs {
+        if let s = (j["start"] as? String).flatMap(isoUTC.date(from:)) {
+            lo = min(lo, s.addingTimeInterval(-86400)); hi = max(hi, s.addingTimeInterval(86400))
+        }
+    }
+    var byRequest: [Int: [EKEvent]] = [:]
+    for e in fetchEvents(lo, hi, [target]) { if let r = meetRequestId(e.notes) { byRequest[r, default: []].append(e) } }
+    var done: [Int] = [], errors: [String] = []
+    for j in jobs {
+        guard let jid = j["job_id"] as? Int else { errors.append("a job has no job_id"); continue }
+        let rid = j["request_id"] as? Int
+        do {
+            guard let rid else { throw Err("no request_id") }
+            let found = byRequest[rid] ?? []
+            switch j["op"] as? String {
+            case "remove":
+                for e in found { try store.remove(e, span: .thisEvent) }
+                byRequest[rid] = nil
+            case "put":
+                guard let s = (j["start"] as? String).flatMap(isoUTC.date(from:)),
+                      let end = (j["end"] as? String).flatMap(isoUTC.date(from:)), end > s
+                else { throw Err("bad start or end") }
+                guard let title = j["title"] as? String, let notes = j["notes"] as? String,
+                      meetRequestId(notes) == rid else { throw Err("bad title or notes (the last line must be [qd-meet:\(rid)])") }
+                let e = found.first ?? EKEvent(eventStore: store)
+                if found.isEmpty { e.calendar = target }
+                e.title = title
+                e.isAllDay = false
+                e.startDate = s
+                e.endDate = end
+                e.location = (j["location"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                e.url = (j["url"] as? String).flatMap { $0.isEmpty ? nil : URL(string: $0) }
+                e.notes = notes
+                if target.supportedEventAvailabilities.contains(.busy) { e.availability = .busy }
+                try store.save(e, span: .thisEvent)
+                for x in found.dropFirst() { try store.remove(x, span: .thisEvent) }  // duplicates
+                byRequest[rid] = [e]
+            default:
+                throw Err("unknown op '\(j["op"] as? String ?? "")'")
+            }
+            done.append(jid)
+        } catch {
+            errors.append("job \(jid)\(rid.map { " (request \($0))" } ?? ""): \(error.localizedDescription)")
+        }
+    }
+    return (done, errors)
+}
+
+func runMeetApply(_ argv: [String]) throws -> Int32 {
+    let usage = "usage: meet-apply --calendar <calendar> < jobs.json"
+    let a = try parseArgs(argv, allowed: ["--calendar"], usage: usage)
+    guard let name = a["--calendar"]?.last else { throw Err(usage) }
+    let input = FileHandle.standardInput.readDataToEndOfFile()
+    guard let obj = (try? JSONSerialization.jsonObject(with: input)) as? [String: Any],
+          let jobs = obj["jobs"] as? [[String: Any]] else { throw Err("stdin must be {\"jobs\": [...]}") }
+    let r = try applyMeetJobs(jobs, calendar: name)
+    print(try jsonText(["done": r.done, "errors": r.errors]))
+    return r.errors.isEmpty ? 0 : 1
+}
+
+/// Do not follow redirects: the bearer token must go only to base_url.
+final class NoRedirect: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
+}
+
+let httpSession: URLSession = {
+    let c = URLSessionConfiguration.ephemeral
+    c.timeoutIntervalForRequest = 30
+    c.timeoutIntervalForResource = 30
+    return URLSession(configuration: c, delegate: NoRedirect(), delegateQueue: nil)
+}()
+
+/// One HTTP call with the bearer token, waited for with a semaphore. A status outside 2xx throws.
+/// Errors name the method, the path and the status, never the token.
+func http(_ method: String, _ base: URL, _ path: String, token: String, body: Any? = nil) throws -> Data {
+    let url = base.appendingPathComponent(path)
+    var req = URLRequest(url: url, timeoutInterval: 30)
+    req.httpMethod = method
+    req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    req.setValue("application/json", forHTTPHeaderField: "Accept")
+    if let body {
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    }
+    var data: Data?, response: URLResponse?, failure: Error?
+    let sem = DispatchSemaphore(value: 0)
+    httpSession.dataTask(with: req) { d, r, e in data = d; response = r; failure = e; sem.signal() }.resume()
+    sem.wait()
+    if let failure { throw Err("\(method) \(path): \(failure.localizedDescription)") }
+    guard let code = (response as? HTTPURLResponse)?.statusCode else { throw Err("\(method) \(path): no HTTP response") }
+    guard (200..<300).contains(code) else { throw Err("\(method) \(path): HTTP \(code)") }
+    return data ?? Data()
+}
+
+/// The token from a file that only the owner can read (mode 600).
+func readToken(_ p: String) throws -> String {
+    let path = (p as NSString).expandingTildeInPath
+    var st = stat()
+    guard stat(path, &st) == 0 else { throw Err("cannot read the token file \(path)") }
+    let mode = Int(st.st_mode) & 0o777
+    guard mode & 0o077 == 0 else {
+        throw Err("the token file \(path) has mode \(String(mode, radix: 8)): group or others can read it. Run chmod 600 on it")
+    }
+    guard let d = FileManager.default.contents(atPath: path),
+          let t = String(data: d, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty,
+          !t.contains(where: { $0.isWhitespace })
+    else { throw Err("the token file \(path) is empty or not one line of text") }
+    return t
+}
+
+/// availability, PUT; GET jobs, meet-apply, POST ack. One log line per run. Exit 1 on any error.
+func pelegSync(_ argv: [String]) throws -> String {
+    let usage = "usage: peleg-sync --config <path>"
+    let a = try parseArgs(argv, allowed: ["--config"], usage: usage)
+    guard let p = a["--config"]?.last else { throw Err(usage) }
+    let cfgPath = (p as NSString).expandingTildeInPath
+    guard let raw = FileManager.default.contents(atPath: cfgPath),
+          let cfg = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any]
+    else { throw Err("cannot read the config \(cfgPath) (want a JSON object)") }
+    guard let baseText = cfg["base_url"] as? String, let tokenFile = cfg["token_file"] as? String,
+          let blocks = cfg["blocks"] as? String, let busy = cfg["busy"] as? [String], let target = cfg["target"] as? String
+    else { throw Err("the config needs base_url, token_file, blocks, busy (a list) and target") }
+    let holidays = (cfg["holidays"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    let days = cfg["days"] as? Int ?? 28
+    // The token goes in a header: https, or http to this Mac only (for a local test).
+    guard let base = URL(string: baseText), let host = base.host,
+          base.scheme == "https" || (base.scheme == "http" && ["127.0.0.1", "localhost", "::1"].contains(host))
+    else { throw Err("base_url must be https (or http to 127.0.0.1/localhost)") }
+    let token = try readToken(tokenFile)
+    let body = try availabilityBody(blocks: blocks, busy: busy, holidays: holidays, days: days)
+    _ = try http("PUT", base, "api/availability", token: token, body: body)
+    let got = try http("GET", base, "api/calendar-jobs", token: token)
+    guard let obj = (try? JSONSerialization.jsonObject(with: got)) as? [String: Any],
+          let jobs = obj["jobs"] as? [[String: Any]] else { throw Err("GET api/calendar-jobs: the answer is not {\"jobs\": [...]}") }
+    let r = try applyMeetJobs(jobs, calendar: target)
+    if !r.done.isEmpty { _ = try http("POST", base, "api/calendar-jobs/ack", token: token, body: ["done": r.done]) }
+    let counts = "blocks=\((body["blocks"] as? [Any])?.count ?? 0) busy=\((body["busy"] as? [Any])?.count ?? 0)"
+        + " jobs=\(jobs.count) done=\(r.done.count) errors=\(r.errors.count)"
+    if !r.errors.isEmpty { throw Err(counts + ": " + r.errors.joined(separator: "; ")) }
+    return counts
+}
+
+func runPelegSync(_ argv: [String]) -> Int32 {
+    let stamp = iso.string(from: Date())
+    do { print("\(stamp) peleg-sync ok \(try pelegSync(argv))"); return 0 }
+    catch {
+        let msg = error.localizedDescription.replacingOccurrences(of: "\n", with: " ")
+        FileHandle.standardError.write(Data("\(stamp) peleg-sync error: \(msg)\n".utf8))
+        return 1
+    }
+}
+
 func send(_ obj: [String: Any]) {
     let d = try! JSONSerialization.data(withJSONObject: obj)
     FileHandle.standardOutput.write(d + "\n".data(using: .utf8)!)
 }
 
 eventsAccessError = requestAccess(.event)
-if CommandLine.arguments.dropFirst().first == "sync" {
-    do { exit(try runSync(Array(CommandLine.arguments.dropFirst(2)))) }
+let cliModes: [String: ([String]) throws -> Int32] = [
+    "sync": runSync, "availability": runAvailability, "meet-apply": runMeetApply, "peleg-sync": runPelegSync,
+]
+if let mode = CommandLine.arguments.dropFirst().first, let run = cliModes[mode] {
+    do { exit(try run(Array(CommandLine.arguments.dropFirst(2)))) }
     catch { FileHandle.standardError.write(Data("error: \(error.localizedDescription)\n".utf8)); exit(1) }
 }
 remindersAccessError = requestAccess(.reminder)
@@ -1092,7 +1370,7 @@ while let line = readLine(strippingNewline: true) {
         let asked = params["protocolVersion"] as? String ?? ""
         result = ["protocolVersion": supported.contains(asked) ? asked : supported[0],
                   "capabilities": ["tools": [:] as [String: Any]],
-                  "serverInfo": ["name": "apple-calendar", "version": "0.6.0"]]
+                  "serverInfo": ["name": "apple-calendar", "version": "0.7.0"]]
     case "ping":
         result = [:]
     case "tools/list":

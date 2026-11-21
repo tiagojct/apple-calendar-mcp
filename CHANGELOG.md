@@ -4,6 +4,14 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] - 2026-11-21
+
+### Added
+- `availability` command line mode: free blocks and busy times (start and end only) as the JSON body of the peleg API.
+- `meet-apply` command line mode: applies peleg calendar jobs (put, remove) to one calendar. The event of a request has `[qd-meet:<request_id>]` as the last line of its notes.
+- `peleg-sync` command line mode: availability, PUT, GET jobs, meet-apply and ack in one run, for launchd. Bearer token from a mode-600 file, 30 s HTTP timeout, one log line per run.
+- `qd_marker` in event results: `meet` or `sync` when the notes hold a qd tag.
+
 ## [0.6.0] - 2026-11-04
 
 ### Added
