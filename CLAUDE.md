@@ -50,7 +50,8 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
 ## Testing
 - Write tests only in a scratch calendar `MCP Test`, never in real calendars. Create it with
   `osascript -e 'tell application "Calendar" to make new calendar with properties {name:"MCP Test"}'`
-  and delete the test events afterwards.
+  and delete the test events afterwards. The first osascript call to Calendar from a new terminal app can wait on
+  an Automation prompt: ask the user to look for it before a retry.
 - `tccutil reset Calendar <id>` does not work for this binary (not an app bundle); re-grant access in
   System Settings > Privacy & Security > Calendars.
 - v0.5.0 changes (free_slots, conflicts, reminder recurrence and overdue) were tested by hand in `MCP Test` and in the Inbox list; test data deleted.
