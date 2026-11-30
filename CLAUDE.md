@@ -36,7 +36,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
 - Bump `serverInfo.version` in `main.swift` and add a `CHANGELOG.md` entry for each release.
 
 ## Sync
-- `sync` is a command line mode in `main.swift`, not an MCP tool. README has the options. launchd runs it, one agent for each source (`quarterdeck-calendar-sync` for TJ UP, `quarterdeck-calendar-sync-google` for TJ Google, `tiago-calendar-sync-rcp` for RISI GH to RCP Profissional with `--match` and `--join`; plists in `~/Developer/dotfiles/launchd`).
+- `sync` is a command line mode in `main.swift`, not an MCP tool. README has the options. launchd runs it, one agent for each source (`tiago-calendar-sync` for TJ UP, `tiago-calendar-sync-google` for TJ Google, `tiago-calendar-sync-rcp` for RISI GH to RCP Profissional with `--match` and `--join`; plists in `~/Developer/dotfiles/launchd`).
 - A copy from another source counts as an existing event, so an invite in two sources gives one copy.
 - The key of a copy includes `occurrenceDate`, so a moved event is a delete and a create. A hand edit stays in a copy until its source changes.
 
