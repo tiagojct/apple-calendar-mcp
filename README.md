@@ -115,6 +115,12 @@ The binary also has a command line mode, for launchd. It is not an MCP tool.
 - It stops with exit code 2 if the source is empty or if most copies would be deleted. `--force` overrides this.
 - `--undo` deletes the copies of that source from one year ago to two years ahead.
 - Attendee data is often missing on read-only calendars, so it cannot skip declined invitations.
+- `--match <regex>` copies only the events whose title matches.
+- `--join <regex>` joins an event whose title matches and that starts exactly when an earlier copied timed event ends: the copy runs to its end. If both titles hold a time range `(HH:MM -> HH:MM)`, the copy gets the joined range. A join event with nothing before it is copied on its own only if it matches `--match`. With `--join`, the window starts one day earlier and the source is read one day past the end, so a night shift across midnight stays one event.
+
+```sh
+./apple-calendar-mcp sync --from "Shifts" --to "Work" --match '^(M|T|N) \(' --join '^D \('
+```
 
 ## Meeting requests (peleg)
 

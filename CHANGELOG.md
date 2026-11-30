@@ -4,6 +4,15 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] - 2026-11-30
+
+### Added
+- `sync --match <regex>`: copy only the events whose title matches.
+- `sync --join <regex>`: join an event that starts when an earlier copied event ends (a night shift split at midnight) into one copy.
+
+### Changed
+- `build.sh` restarts every loaded launchd job with `calendar-sync` in its label.
+
 ## [0.7.0] - 2026-11-21
 
 ### Added

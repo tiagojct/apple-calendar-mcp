@@ -36,7 +36,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
 - Bump `serverInfo.version` in `main.swift` and add a `CHANGELOG.md` entry for each release.
 
 ## Sync
-- `sync` is a command line mode in `main.swift`, not an MCP tool. README has the options. launchd runs it, one agent for each source (`quarterdeck-calendar-sync` for TJ UP, `quarterdeck-calendar-sync-google` for TJ Google, plists in `~/Developer/dotfiles/launchd`).
+- `sync` is a command line mode in `main.swift`, not an MCP tool. README has the options. launchd runs it, one agent for each source (`quarterdeck-calendar-sync` for TJ UP, `quarterdeck-calendar-sync-google` for TJ Google, `tiago-calendar-sync-rcp` for RISI GH to RCP Profissional with `--match` and `--join`; plists in `~/Developer/dotfiles/launchd`).
 - A copy from another source counts as an existing event, so an invite in two sources gives one copy.
 - The key of a copy includes `occurrenceDate`, so a moved event is a delete and a create. A hand edit stays in a copy until its source changes.
 
@@ -57,6 +57,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
 - v0.5.0 changes (free_slots, conflicts, reminder recurrence and overdue) were tested by hand in `MCP Test` and in the Inbox list; test data deleted.
 - v0.6.0 `sync` was tested by hand from `TJ UP` to `MCP Test` (create, no change, update, stale delete, other source kept, manual event kept, duplicate skip, stop guard, undo); test data deleted. `MCP Test` is a local calendar, so iCloud storage was not tested.
 - v0.7.0 `availability`, `meet-apply` and `peleg-sync` were tested by hand in `MCP Test` (local, source "Default") with TJ Eventos and Feriados read only, and against a local peleg app (put, put again, update, fake tag in the subject, bad notes, put and remove in one batch, remove, remove with no event, approve and cancel end to end, token and HTTP errors); test data deleted. HTTPS and the launchd run were not tested.
+- v0.8.0 `sync --match --join` was tested by hand from RISI GH (read only) to `MCP Test` (create, no change, update of a joined copy, bad regex, undo); plain sync of TJ UP unchanged; test data deleted. The window start a day earlier (a night copy after midnight) was not tested live.
 - Last full manual pass (v0.4.0): all event, search, import_ics (incl. 6 Windows TZIDs, EXDATE,
   BYSETPOS/BYMONTH) and reminder paths. Not covered: access re-request after a real denial,
   time-zone change while the server runs, EXDATE removal failure, read-only reminder lists.

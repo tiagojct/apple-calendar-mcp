@@ -962,9 +962,13 @@ func syncAlarms(_ e: EKEvent) -> [Int] {
     (e.alarms ?? []).compactMap { $0.absoluteDate == nil ? Int(-$0.relativeOffset / 60) : nil }.sorted()
 }
 
+/// One source event as it is copied. A `--join` can give it a later end and a new title.
+struct SyncItem { let s: EKEvent; var end: Date; var title: String? }
+
 /// Changes when a copied field of the source changes.
-func syncFingerprint(_ e: EKEvent) -> String {
-    sha([e.title ?? "", "\(e.startDate.timeIntervalSince1970)", "\(e.endDate.timeIntervalSince1970)",
+func syncFingerprint(_ w: SyncItem) -> String {
+    let e = w.s
+    return sha([w.title ?? "", "\(e.startDate.timeIntervalSince1970)", "\(w.end.timeIntervalSince1970)",
          "\(e.isAllDay)", e.location ?? "", e.notes ?? "", e.url?.absoluteString ?? "",
          "\(e.availability == .free)", "\(syncAlarms(e))"].joined(separator: "\u{1f}"), 12)
 }
@@ -976,12 +980,13 @@ func syncMarker(_ notes: String?) -> (tag: String, key: String, fp: String)? {
     return (p[1], p[2], p[3])
 }
 
-func syncFill(_ c: EKEvent, from s: EKEvent, marker: String) {
-    c.title = s.title
+func syncFill(_ c: EKEvent, from w: SyncItem, marker: String) {
+    let s = w.s
+    c.title = w.title
     c.isAllDay = s.isAllDay
     c.timeZone = s.timeZone
     c.startDate = s.startDate
-    c.endDate = s.endDate
+    c.endDate = w.end
     c.location = s.location
     c.url = s.url
     c.notes = (s.notes?.isEmpty == false ? s.notes! + "\n\n" : "") + marker
@@ -991,17 +996,54 @@ func syncFill(_ c: EKEvent, from s: EKEvent, marker: String) {
 
 func syncNormal(_ s: String?) -> String { (s ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
 
+func syncHit(_ re: NSRegularExpression, _ s: String?) -> Bool {
+    let t = s ?? ""
+    return re.firstMatch(in: t, range: NSRange(t.startIndex..., in: t)) != nil
+}
+
+/// Source events sorted by start, filtered by `match`. An event that matches `join` and starts exactly when an
+/// earlier kept timed event ends is joined to it: the copy runs to its end. When both titles hold a time range
+/// "(HH:MM -> HH:MM)", the end time of the first becomes the end time of the second.
+/// A join event with no event before it is kept on its own only if it matches `match`.
+func syncItems(_ events: [EKEvent], match: NSRegularExpression?, join: NSRegularExpression?) -> [SyncItem] {
+    let range = try! NSRegularExpression(pattern: #"\((\d{1,2}:\d{2}) -> (\d{1,2}:\d{2})\)"#)
+    func times(_ t: String) -> (NSRange, String)? {
+        guard let m = range.firstMatch(in: t, range: NSRange(t.startIndex..., in: t)),
+              let r = Range(m.range(at: 2), in: t) else { return nil }
+        return (m.range(at: 2), String(t[r]))
+    }
+    var out: [SyncItem] = []
+    for e in events.sorted(by: { $0.startDate < $1.startDate }) {
+        if let join, syncHit(join, e.title), !e.isAllDay,
+           let i = out.lastIndex(where: { !$0.s.isAllDay && $0.end == e.startDate }) {
+            out[i].end = e.endDate
+            if let t = out[i].title, let (r1, _) = times(t), let (_, end2) = times(e.title ?? "") {
+                out[i].title = (t as NSString).replacingCharacters(in: r1, with: end2)
+            }
+            continue
+        }
+        if let match, !syncHit(match, e.title) { continue }
+        out.append(SyncItem(s: e, end: e.endDate, title: e.title))
+    }
+    return out
+}
+
 func runSync(_ argv: [String]) throws -> Int32 {
     var opts: [String: String] = [:]; var flags = Set<String>(); var i = 0
     while i < argv.count {
         let k = argv[i]
         if ["--dry-run", "--force", "--undo"].contains(k) { flags.insert(k); i += 1; continue }
-        guard ["--from", "--to", "--days"].contains(k), i + 1 < argv.count else { throw Err("bad argument \(k)") }
+        guard ["--from", "--to", "--days", "--match", "--join"].contains(k), i + 1 < argv.count else { throw Err("bad argument \(k)") }
         opts[k] = argv[i + 1]; i += 2
     }
     guard let from = opts["--from"], let to = opts["--to"] else {
-        throw Err("usage: sync --from <calendar> --to <calendar> [--days 90] [--dry-run] [--force] [--undo]")
+        throw Err("usage: sync --from <calendar> --to <calendar> [--days 90] [--match <regex>] [--join <regex>] [--dry-run] [--force] [--undo]")
     }
+    func regex(_ k: String) throws -> NSRegularExpression? {
+        guard let p = opts[k] else { return nil }
+        do { return try NSRegularExpression(pattern: p) } catch { throw Err("\(k): bad regular expression") }
+    }
+    let match = try regex("--match"), join = try regex("--join")
     guard let days = Int(opts["--days"] ?? "90"), days > 0 else { throw Err("--days must be a positive number") }
     let dry = flags.contains("--dry-run")
     let sources = try calendars(named: from)
@@ -1012,8 +1054,8 @@ func runSync(_ argv: [String]) throws -> Int32 {
     let cal = Calendar.current
     let today = cal.startOfDay(for: Date())
     var out: [String] = []; var errors = 0
-    func act(_ what: String, _ e: EKEvent, _ write: () throws -> Void) {
-        out.append("\(what): \(fmtDate(e.startDate, allDay: e.isAllDay)) | \(e.title ?? "")")
+    func act(_ what: String, _ e: EKEvent, title: String? = nil, _ write: () throws -> Void) {
+        out.append("\(what): \(fmtDate(e.startDate, allDay: e.isAllDay)) | \(title ?? e.title ?? "")")
         guard !dry else { return }
         do { try write() } catch { errors += 1; out.append("error: \(error.localizedDescription)") }
     }
@@ -1023,8 +1065,15 @@ func runSync(_ argv: [String]) throws -> Int32 {
         for e in wide where syncMarker(e.notes)?.tag == tag { act("delete", e) { try store.remove(e, span: .thisEvent) } }
     } else {
         let end = cal.date(byAdding: .day, value: days, to: today)!
-        let wanted = fetchEvents(today, end, [source]).filter { $0.status != .canceled }
-        let existing = fetchEvents(today, end, [target])
+        // With --join, start a day earlier, so a joined copy that began yesterday (a night shift) stays wanted,
+        // and leave alone events that began before that day: a joined copy there would look stale.
+        let start = join == nil ? today : cal.date(byAdding: .day, value: -1, to: today)!
+        let inWindow: (EKEvent) -> Bool = { join == nil || $0.startDate >= start }
+        // ...and read the source a day past the end, so a night that starts on the last day is joined to its end.
+        let sourceEnd = join == nil ? end : cal.date(byAdding: .day, value: 1, to: end)!
+        let wanted = syncItems(fetchEvents(start, sourceEnd, [source]).filter { $0.status != .canceled && inWindow($0) }, match: match, join: join)
+            .filter { $0.s.startDate < end }
+        let existing = fetchEvents(start, end, [target]).filter(inWindow)
         var copies: [String: EKEvent] = [:]; var extra: [EKEvent] = []; var others = Set<String>()
         for e in existing {
             if let m = syncMarker(e.notes) {
@@ -1036,7 +1085,7 @@ func runSync(_ argv: [String]) throws -> Int32 {
                 if let x = e.calendarItemExternalIdentifier { others.insert(x) }
             }
         }
-        let wantedKeys = Set(wanted.map(syncKey))
+        let wantedKeys = Set(wanted.map { syncKey($0.s) })
         let stale = copies.filter { !wantedKeys.contains($0.key) }.map(\.value) + extra
         // An empty or broken source must not wipe the target.
         if !flags.contains("--force"), !copies.isEmpty, wanted.isEmpty || (stale.count > 5 && stale.count * 2 > copies.count) {
@@ -1044,19 +1093,20 @@ func runSync(_ argv: [String]) throws -> Int32 {
             return 2
         }
         for e in stale { act("delete", e) { try store.remove(e, span: .thisEvent) } }
-        for s in wanted {
-            let key = syncKey(s), fp = syncFingerprint(s), marker = "[qd-sync:\(tag):\(key):\(fp)]"
+        for w in wanted {
+            let s = w.s
+            let key = syncKey(s), fp = syncFingerprint(w), marker = "[qd-sync:\(tag):\(key):\(fp)]"
             if let c = copies[key] {
                 guard syncMarker(c.notes)?.fp != fp else { continue }
-                act("update", s) { syncFill(c, from: s, marker: marker); try store.save(c, span: .thisEvent) }
-            } else if others.contains("\(syncNormal(s.title))|\(s.startDate.timeIntervalSince1970)")
+                act("update", s, title: w.title) { syncFill(c, from: w, marker: marker); try store.save(c, span: .thisEvent) }
+            } else if others.contains("\(syncNormal(w.title))|\(s.startDate.timeIntervalSince1970)")
                         || (!(s.hasRecurrenceRules || s.isDetached) && s.calendarItemExternalIdentifier.map(others.contains) == true) {
                 continue  // the target already has this event, not as a copy
             } else {
-                act("create", s) {
+                act("create", s, title: w.title) {
                     let c = EKEvent(eventStore: store)
                     c.calendar = target
-                    syncFill(c, from: s, marker: marker)
+                    syncFill(c, from: w, marker: marker)
                     try store.save(c, span: .thisEvent)
                 }
             }
@@ -1370,7 +1420,7 @@ while let line = readLine(strippingNewline: true) {
         let asked = params["protocolVersion"] as? String ?? ""
         result = ["protocolVersion": supported.contains(asked) ? asked : supported[0],
                   "capabilities": ["tools": [:] as [String: Any]],
-                  "serverInfo": ["name": "apple-calendar", "version": "0.7.0"]]
+                  "serverInfo": ["name": "apple-calendar", "version": "0.8.0"]]
     case "ping":
         result = [:]
     case "tools/list":
